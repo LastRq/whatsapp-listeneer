@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDiskSpaceError } from './storage-maintenance.js';
 
 export function requireTenant(value) {
   if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(value)) throw new Error('Cuenta inválida o ausente.');
@@ -17,7 +18,13 @@ export function createTenantIngestion({ request, inbox, mirror = async () => {},
     const phone = String(payload.phone || '').replace(/\D/g, '');
     if (!/^\d{8,15}$/.test(phone)) throw new Error('Número de WhatsApp no válido.');
     const key = tenantKey(tenant, phone);
-    const receipt = inbox?.put(payload);
+    let receipt = null;
+    try {
+      receipt = inbox?.put(payload) ?? null;
+    } catch (err) {
+      if (!isDiskSpaceError(err)) throw err;
+      console.warn('[Inbox:' + tenant + '] Disco lleno (ENOSPC); guardando directamente en Supabase en memoria.');
+    }
     const previous = locks.get(key) || Promise.resolve();
     const operation = previous.catch(() => {}).then(async () => {
       const rows = await request('leads?tenant_id=eq.' + encodeURIComponent(tenant) + '&phone=in.(' + phone + ',%2B' + phone + ')&select=*&order=created_at.asc&limit=1');

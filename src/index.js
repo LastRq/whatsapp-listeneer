@@ -12,6 +12,7 @@ import { installAccountRoutes, verifyAccountRequest, authorizeTenant, verifyLink
 import { createDurableInbox } from './durable-inbox.js';
 import { createTenantIngestion, createSupabaseRequest, requireTenant, tenantKey } from './tenant-ingestion.js';
 import { loadTenantConfig, sendMetaEvent, installMetaRoutes } from './meta-integration.js';
+import { pruneAuthStorage, getStorageHealth } from './storage-maintenance.js';
 const RELEASE = 'tenant-ingestion-20261108-placeholder-recovery';
 const metrics = new Map();
 function metric(tenant, reason) {
@@ -74,6 +75,17 @@ try {
 const app = express();
 const PORT = process.env.PORT || 3000;
 const AUTH_DIR = process.env.AUTH_DATA_DIR || process.env.RENDER_DISK_PATH || path.join(__dirname, 'auth_baileys');
+try {
+  const initialPrune = pruneAuthStorage(AUTH_DIR);
+  if (initialPrune.prunedFiles > 0) {
+    console.log(`🧹 [Storage] Limpieza inicial en ${AUTH_DIR}: ${initialPrune.prunedFiles} archivos obsoletos eliminados.`);
+  }
+} catch (pruneErr) {
+  console.warn('[Storage] Advertencia en limpieza inicial:', pruneErr.message);
+}
+setInterval(() => {
+  try { pruneAuthStorage(AUTH_DIR); } catch {}
+}, 30 * 60 * 1000).unref();
 const TENANT_ID = process.env.TENANT_ID || 'kindev';
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'kindevads';
 const FIRESTORE_REST_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/leads`;
@@ -1110,16 +1122,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
     if (!fs.existsSync(authDir)) {
       fs.mkdirSync(authDir, { recursive: true });
     }
-
-    // Preserve v6 keys independently before the automatic v7 LID migration.
-    const backup = path.join(AUTH_DIR, 'pre-v7-backup', tenantId);
-    if (!fs.existsSync(path.join(backup, '.complete'))) {
-      fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
-      for (const entry of fs.readdirSync(authDir, { withFileTypes: true })) {
-        if (entry.isFile() && /^(creds\.json|(?:session|sender-key|pre-key|app-state-sync-key|app-state-sync-version|lid-mapping|device-list|tctoken)-.*\.json)$/.test(entry.name)) fs.copyFileSync(path.join(authDir, entry.name), path.join(backup, entry.name));
-      }
-      fs.writeFileSync(path.join(backup, '.complete'), new Date().toISOString());
-    }
+    try { pruneAuthStorage(AUTH_DIR); } catch {}
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     const logger = pino({ level: 'warn', hooks: { logMethod(args, method, level) {
       const error = args.find(arg => typeof arg === 'object' && (arg?.err || arg?.error))?.err || args.find(arg => typeof arg === 'object' && arg?.error)?.error;
@@ -1205,20 +1208,18 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
             globalSock = null;
           }
           updateFirestoreStatus(tenantId, 'disconnected', '', 'Sesión cerrada');
-          // Archivar credenciales expiradas o desvinculadas para regenerar código QR limpio
-          const archive = path.join(AUTH_DIR, 'relink-backups', tenantId, String(Date.now()));
+          // Limpiar credenciales revocadas sin acumular respaldos infinitos en disco
           try {
-            fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
             const authRoot = path.resolve(session.authDir);
             for (const entry of fs.readdirSync(authRoot, { withFileTypes: true })) {
               if (!entry.isFile() || !/^(creds\.json|(?:session|sender-key|pre-key|app-state-sync-key|app-state-sync-version|lid-mapping|device-list|tctoken)-.*\.json)$/.test(entry.name)) continue;
               const source = path.resolve(authRoot, entry.name);
               if (path.dirname(source) === authRoot) {
-                try { fs.renameSync(source, path.join(archive, entry.name)); } catch {}
+                try { fs.rmSync(source, { force: true }); } catch {}
               }
             }
           } catch (e) {
-            console.warn(`[WhatsApp:${tenantId}] Error archivando sesión desvinculada:`, e.message);
+            console.warn(`[WhatsApp:${tenantId}] Error limpiando sesión desvinculada:`, e.message);
           }
           clearTimeout(session.reconnectTimer);
           session.reconnectTimer = setTimeout(() => {
@@ -1360,6 +1361,7 @@ app.get(['/api/whatsapp/status', '/api/status'], (req, res) => {
       filterMode: 'bimodal_intelligent',
       trackedOutboundCount: outboundPhonesMap.size,
       processedMessagesCount: processedMessageIds.size,
+      storage: getStorageHealth(AUTH_DIR),
       updatedAt: new Date().toISOString()
     });
   }
@@ -1377,6 +1379,7 @@ app.get(['/api/whatsapp/status', '/api/status'], (req, res) => {
     filterMode: 'bimodal_intelligent',
     trackedOutboundCount: outboundPhonesMap.size,
     processedMessagesCount: processedMessageIds.size,
+    storage: getStorageHealth(AUTH_DIR),
     updatedAt: new Date().toISOString()
   });
 });
@@ -1810,15 +1813,13 @@ app.post('/api/whatsapp/relink', async (req, res) => {
     session.qrCodeDataUrl = '';
     previousSocket?.end(new Error('Relink requested for this account'));
     await new Promise(resolve => setTimeout(resolve, 500));
-    const archive = path.join(AUTH_DIR, 'relink-backups', tenantId, String(Date.now()));
-    fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
     const authRoot = path.resolve(session.authDir);
     let archivedFiles = 0;
     for (const entry of fs.readdirSync(authRoot, { withFileTypes: true })) {
       if (!entry.isFile() || !/^(creds\.json|(?:session|sender-key|pre-key|app-state-sync-key|app-state-sync-version|lid-mapping|device-list|tctoken)-.*\.json)$/.test(entry.name)) continue;
       const source = path.resolve(authRoot, entry.name);
       if (path.dirname(source) !== authRoot) throw new Error('Invalid auth file path');
-      fs.renameSync(source, path.join(archive, entry.name));
+      fs.rmSync(source, { force: true });
       archivedFiles++;
     }
     session.starting = false;
