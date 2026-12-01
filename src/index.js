@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import { createPlaceholderRecovery, recoverPeerMessages } from './placeholder-recovery.js';
@@ -1043,6 +1043,36 @@ let lastStatusWriteTime = 0;
 
 // --- GESTOR MULTI-SESIÓN DE WHATSAPP (BAILEYS) ---
 const sessions = new Map(); // tenantId -> SessionState
+const WA_VERSION_CACHE_TTL_MS = 60 * 60 * 1000;
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+let pendingWaVersionFetch = null;
+
+async function resolveWaWebVersion(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedWaVersion && now - cachedWaVersionAt < WA_VERSION_CACHE_TTL_MS) {
+    return cachedWaVersion;
+  }
+  if (!pendingWaVersionFetch) {
+    pendingWaVersionFetch = (async () => {
+      try {
+        const res = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+        if (res?.isLatest && Array.isArray(res.version) && res.version.length === 3) {
+          cachedWaVersion = res.version;
+          cachedWaVersionAt = Date.now();
+          console.log(`🌐 [WhatsApp] Versión WA Web activa resuelta: ${cachedWaVersion.join('.')}`);
+          return cachedWaVersion;
+        }
+      } catch (err) {
+        console.warn('[WhatsApp] No se pudo consultar fetchLatestWaWebVersion:', err.message);
+      } finally {
+        pendingWaVersionFetch = null;
+      }
+      return cachedWaVersion || undefined;
+    })();
+  }
+  return pendingWaVersionFetch;
+}
 
 function sanitizeTenantId(raw) {
   if (!raw) return 'kindev';
@@ -1099,13 +1129,14 @@ function getOrCreateSession(rawTenantId = 'kindev') {
       authDir: getTenantAuthDir(tenantId),
       lastStatusWritten: '',
       lastStatusWriteTime: 0,
-      starting: false
+      starting: false,
+      reconnectAttempts: 0
     };
     sessions.set(tenantId, session);
     startTenantWhatsAppBot(tenantId).catch(err => {
       console.error(`[WhatsApp:${tenantId}] Error iniciando sesión:`, err);
     });
-  } else if (!session.sock && !session.starting) {
+  } else if (!session.sock && !session.starting && !session.reconnectTimer) {
     void startTenantWhatsAppBot(tenantId).catch(error => console.warn('[WhatsApp:' + tenantId + ']', error.message));
   }
   return session;
@@ -1115,6 +1146,8 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
   const tenantId = sanitizeTenantId(rawTenantId);
   const session = sessions.get(tenantId) || getOrCreateSession(tenantId);
   if (session.starting) return;
+  clearTimeout(session.reconnectTimer);
+  session.reconnectTimer = null;
   session.starting = true;
 
   try {
@@ -1122,7 +1155,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
     if (!fs.existsSync(authDir)) {
       fs.mkdirSync(authDir, { recursive: true });
     }
-    try { pruneAuthStorage(AUTH_DIR); } catch {}
+    const waVersion = await resolveWaWebVersion();
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     const logger = pino({ level: 'warn', hooks: { logMethod(args, method, level) {
       const error = args.find(arg => typeof arg === 'object' && (arg?.err || arg?.error))?.err || args.find(arg => typeof arg === 'object' && arg?.error)?.error;
@@ -1134,6 +1167,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
 
     const sock = makeWASocket({
       auth: state,
+      ...(waVersion ? { version: waVersion } : {}),
       shouldIgnoreJid: jid => jid.endsWith('@g.us') || jid.includes('broadcast') || jid.endsWith('@newsletter'),
       logger,
       printQRInTerminal: false,
@@ -1157,6 +1191,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
 
       if (qr) {
         try {
+          session.reconnectAttempts = 0;
           session.qrCodeDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 7 });
           session.connectionStatus = 'qr_ready';
           if (tenantId === 'kindev') {
@@ -1183,6 +1218,10 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
           errMsg.includes('unauthorized') ||
           errMsg.includes('conflict');
         const shouldReconnect = !isLoggedOut;
+        if (statusCode === 405 || statusCode === 428) {
+          cachedWaVersion = null;
+          cachedWaVersionAt = 0;
+        }
         console.log(`⚠️ [WhatsApp:${tenantId}] Conexión cerrada (código: ${statusCode}). Reconectando: ${shouldReconnect}`);
         session.connectionStatus = 'reconnecting';
         session.qrCodeDataUrl = '';
@@ -1195,9 +1234,17 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
         updateFirestoreStatus(tenantId, 'reconnecting', '', 'Reconectando conexión');
 
         if (shouldReconnect) {
+          session.reconnectAttempts = (session.reconnectAttempts || 0) + 1;
+          const delayMs = Math.min(3000 * (2 ** Math.min(session.reconnectAttempts - 1, 4)), 60000);
           clearTimeout(session.reconnectTimer);
-          session.reconnectTimer = setTimeout(() => startTenantWhatsAppBot(tenantId), 3000);
+          session.reconnectTimer = setTimeout(() => {
+            session.reconnectTimer = null;
+            startTenantWhatsAppBot(tenantId).catch(err => {
+              console.error(`[WhatsApp:${tenantId}] Error en reconexión:`, err.message);
+            });
+          }, delayMs);
         } else {
+          session.reconnectAttempts = 0;
           session.connectionStatus = 'initializing';
           session.connectedUser = '';
           session.qrCodeDataUrl = '';
@@ -1223,6 +1270,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
           }
           clearTimeout(session.reconnectTimer);
           session.reconnectTimer = setTimeout(() => {
+            session.reconnectTimer = null;
             startTenantWhatsAppBot(tenantId).catch(err => {
               console.error(`[WhatsApp:${tenantId}] Error reiniciando para nuevo QR:`, err.message);
             });
@@ -1230,6 +1278,7 @@ async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
         }
       } else if (connection === 'open') {
         console.log(`✅ [WhatsApp:${tenantId}] Conexión establecida con éxito!`);
+        session.reconnectAttempts = 0;
         session.connectionStatus = 'connected';
         session.qrCodeDataUrl = '';
         const jid = sock.user?.id || '';
