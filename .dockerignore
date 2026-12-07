@@ -1,0 +1,10 @@
+node_modules/
+auth_baileys/
+sessions/
+.env
+.env.*
+*.log
+.git/
+tests/
+scripts/
+render.yaml

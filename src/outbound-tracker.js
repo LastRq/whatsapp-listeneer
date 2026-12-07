@@ -1,5 +1,6 @@
 import { TENANT_ID, firestoreFetch } from './firebase-client.js';
-import { DOCUMENTS_URL, decode, loadTenantConfig, authorizeMeta, patchDocument, OFFICIAL_ORIGINS } from './meta-integration.js';
+import { DOCUMENTS_URL, decode, loadTenantConfig, authorizeMeta, patchDocument } from './meta-integration.js';
+import { isOfficialOrigin } from './http-status.js';
 import { findPhoneLead } from './whatsapp-leads.js';
 export function summarizeOutbound(leads, now = Date.now()) {
   const entries = leads.filter(l => l.tenantId === TENANT_ID && l.outboundTracking?.firstSentAt).map(l => ({
@@ -39,7 +40,7 @@ export async function observeCrmConversation(msg) {
 export function installOutboundRoutes(app) {
   app.use('/api/whatsapp/outbound-tracker-full', async (req,res,next) => {
     const origin = req.get('Origin');
-    if (origin && !OFFICIAL_ORIGINS.has(origin)) return res.status(403).json({error:'Origen no permitido.'});
+    if (origin && !isOfficialOrigin(origin)) return res.status(403).json({error:'Origen no permitido.'});
     if (origin) res.set('Access-Control-Allow-Origin',origin).vary('Origin');
     res.set('Cache-Control','no-store').set('Access-Control-Allow-Headers','X-Meta-Token').set('Access-Control-Allow-Methods','GET,OPTIONS');
     if (req.method === 'OPTIONS') return res.sendStatus(204);

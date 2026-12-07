@@ -1,6 +1,7 @@
 import { loadDatabaseTenantConfig, verifyAccountRequest, authorizeTenant } from './account-auth.js';
 import crypto from 'node:crypto';
 import { firestoreFetch, FIREBASE_PROJECT_ID } from './firebase-client.js';
+import { isOfficialOrigin } from './http-status.js';
 
 export const GRAPH_VERSION = 'v21.0';
 export const DOCUMENTS_URL = 'https://firestore.googleapis.com/v1/projects/' + FIREBASE_PROJECT_ID + '/databases/(default)/documents';
@@ -221,7 +222,7 @@ export async function fetchTenantInsights(config) {
 export function installMetaRoutes(app, { loadConfig = loadTenantConfig, sendEvent = sendMetaEvent, checkConfig = checkMetaConfig, fetchInsights = fetchTenantInsights, verifyMember = verifyAccountRequest } = {}) {
   app.use('/api/meta', (req, res, next) => {
     const origin = req.get('Origin');
-    if (origin && !OFFICIAL_ORIGINS.has(origin)) return res.status(403).json({ error: 'Origen no permitido.' });
+    if (origin && !isOfficialOrigin(origin)) return res.status(403).json({ error: 'Origen no permitido.' });
     if (origin) res.set('Access-Control-Allow-Origin', origin).vary('Origin');
     res.set('Cache-Control', 'no-store');
     res.set('Access-Control-Allow-Headers', 'Content-Type,X-Meta-Token,Authorization');

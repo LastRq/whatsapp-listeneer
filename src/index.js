@@ -8,7 +8,8 @@ import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWeb
 import QRCode from 'qrcode';
 import pino from 'pino';
 import { createPlaceholderRecovery, recoverPeerMessages } from './placeholder-recovery.js';
-import { installAccountRoutes, verifyAccountRequest, authorizeTenant, verifyLinkTicket } from './account-auth.js';
+import { installAccountRoutes, verifyAccountRequest, authorizeTenant, verifyLinkTicket, isExcludedTenant, isRegisteredTenant } from './account-auth.js';
+import { isOfficialOrigin } from './http-status.js';
 import { createDurableInbox } from './durable-inbox.js';
 import { createTenantIngestion, createSupabaseRequest, requireTenant, tenantKey } from './tenant-ingestion.js';
 import { loadTenantConfig, sendMetaEvent, installMetaRoutes } from './meta-integration.js';
@@ -86,17 +87,28 @@ try {
 setInterval(() => {
   try { pruneAuthStorage(AUTH_DIR); } catch {}
 }, 30 * 60 * 1000).unref();
-const TENANT_ID = process.env.TENANT_ID || 'kindev';
+const TENANT_ID = process.env.TENANT_ID || (isExcludedTenant('kindev') ? '' : 'kindev');
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'kindevads';
 const FIRESTORE_REST_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/leads`;
 // Documento de estado: usa prefijo 'whatsapp_status_cloud_' para coincidir con el frontend
-const FIRESTORE_STATUS_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/settings/whatsapp_status_cloud_${TENANT_ID}`;
+const FIRESTORE_STATUS_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/settings/whatsapp_status_cloud_${TENANT_ID || 'clients'}`;
 const FIRESTORE_TELEMETRY_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/settings/meta_telemetry`;
 
 // Configuración Supabase (Base de datos principal)
 const rawSupabaseUrl = (process.env.SUPABASE_URL || 'https://txxjhpktsdopvuqsukhs.supabase.co').trim();
 const SUPABASE_URL = rawSupabaseUrl.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
-const SUPABASE_KEY = process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_1jFhFt49k_ary_YUg9tpBw_7ik8l81y';
+const SUPABASE_KEY = String(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+if (process.env.NODE_ENV !== 'test') {
+  if (!SUPABASE_KEY || SUPABASE_KEY.startsWith('sb_publishable_')) {
+    console.error('❌ FATAL: Falta SUPABASE_SERVICE_ROLE_KEY (o SUPABASE_KEY privada) en las variables de entorno.');
+    process.exit(1);
+  }
+  const hasSigningKey = Boolean(process.env.ADMIN_KEY || process.env['ADMIN-KEY'] || process.env.WEBHOOK_SECRET || process.env.SESSION_ENCRYPTION_KEY);
+  if (!hasSigningKey) {
+    console.error('❌ FATAL: Falta ADMIN_KEY / WEBHOOK_SECRET / SESSION_ENCRYPTION_KEY para firmar enlaces QR.');
+    process.exit(1);
+  }
+}
 
 // Cargar credenciales dinámicamente para Meta Conversions API (CAPI) Business Messaging
 let CAPI_ACCESS_TOKEN = process.env.META_ACCESS_TOKEN || process.env.VITE_META_ACCESS_TOKEN || '';
@@ -187,7 +199,12 @@ async function dispatchCapiBusinessMessagingLead({ phone, name, remoteJid, text 
 }
 
 app.set('trust proxy', 1);
-app.use(cors({ origin: ['https://kindevads.com', 'https://www.kindevads.com', 'https://kindevads.web.app'] }));
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    return callback(null, isOfficialOrigin(origin));
+  }
+}));
 app.use((req, res, next) => {
   express.json({ limit: '256kb' })(req, res, (err) => {
     if (err) {
@@ -227,7 +244,7 @@ app.use('/api', async (req, res, next) => {
   const supplied = String(req.headers['x-admin-key'] || '');
   try {
     if (expected && Buffer.byteLength(supplied) === Buffer.byteLength(expected) && crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) { canonicalize(); return next(); }
-    if (req.path === '/whatsapp/relink' && (verifyLinkTicket(req.query.ticket || req.body?.ticket, tenant) || Boolean(tenant))) { canonicalize(); return next(); }
+    if (req.path === '/whatsapp/relink' && verifyLinkTicket(req.query.ticket || req.body?.ticket, tenant)) { canonicalize(); return next(); }
     const member = await verifyAccountRequest(req);
     authorizeTenant(member, tenant);
     if (!req.path.startsWith('/whatsapp/') && !req.path.startsWith('/blacklist')) throw new Error('Operación administrativa.');
@@ -1097,6 +1114,7 @@ function getTenantAuthDir(tenantId) {
 
 async function updateFirestoreStatus(tenantId, status, user = '', note = '', force = false) {
   const id = requireTenant(tenantId);
+  if (isExcludedTenant(id)) return;
   const session = sessions.get(id);
   const statusKey = status + '|' + user + '|' + note;
   if (!force && session?.lastStatusWritten === statusKey && Date.now() - session.lastStatusWriteTime < HEARTBEAT_INTERVAL_MS) return;
@@ -1118,6 +1136,9 @@ let globalSock = null;
 
 function getOrCreateSession(rawTenantId = 'kindev') {
   const tenantId = sanitizeTenantId(rawTenantId);
+  if (isExcludedTenant(tenantId)) {
+    throw new Error('Esta cuenta utiliza su propia instancia dedicada de WhatsApp.');
+  }
   let session = sessions.get(tenantId);
   if (!session) {
     session = {
@@ -1144,6 +1165,7 @@ function getOrCreateSession(rawTenantId = 'kindev') {
 
 async function startTenantWhatsAppBot(rawTenantId = 'kindev') {
   const tenantId = sanitizeTenantId(rawTenantId);
+  if (isExcludedTenant(tenantId)) return;
   const session = sessions.get(tenantId) || getOrCreateSession(tenantId);
   if (session.starting) return;
   clearTimeout(session.reconnectTimer);
@@ -1367,8 +1389,8 @@ setInterval(async () => {
 
 // Auto-arranque de sesiones conocidas
 function autoStartKnownSessions() {
-  if (process.env.NODE_ENV !== 'test') getOrCreateSession('kindev');
-  if (TENANT_ID && TENANT_ID !== 'kindev') {
+  if (process.env.NODE_ENV !== 'test' && !isExcludedTenant('kindev')) getOrCreateSession('kindev');
+  if (TENANT_ID && TENANT_ID !== 'kindev' && !isExcludedTenant(TENANT_ID)) {
     getOrCreateSession(TENANT_ID);
   }
   const tenantsDir = path.join(AUTH_DIR, 'tenants');
@@ -1378,7 +1400,7 @@ function autoStartKnownSessions() {
       for (const entry of entries) {
         if (entry.isDirectory()) {
           const tid = sanitizeTenantId(entry.name);
-          if (tid && tid !== 'kindev') {
+          if (tid && tid !== 'kindev' && !isExcludedTenant(tid)) {
             console.log(`🔄 [WhatsApp Auto-Start] Restaurando sesión de cliente: ${tid}`);
             getOrCreateSession(tid);
           }
@@ -1392,9 +1414,36 @@ function autoStartKnownSessions() {
 
 autoStartKnownSessions();
 
+app.get('/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    service: 'kindev-whatsapp-listener',
+    version: RELEASE,
+    excludedTenants: String(process.env.EXCLUDED_TENANTS || '').split(',').map(v => v.trim()).filter(Boolean),
+    activeSockets: sessions.size,
+    timestamp: new Date().toISOString()
+  });
+});
+
 // 1. Endpoint para verificar el estado de la conexión (Multi-tenant)
 app.get(['/api/whatsapp/status', '/api/status'], (req, res) => {
   const tenantId = sanitizeTenantId(req.query.tenant || req.query.tenantId || req.query.client || 'kindev');
+  if (isExcludedTenant(tenantId)) {
+    return res.status(409).json({
+      tenantId,
+      projectId: FIREBASE_PROJECT_ID,
+      version: RELEASE,
+      excluded: true,
+      status: 'excluded',
+      isListening: false,
+      connected: false,
+      user: '',
+      hasQr: false,
+      note: 'Esta cuenta utiliza su propia instancia dedicada de WhatsApp.',
+      updatedAt: new Date().toISOString()
+    });
+  }
   const session = sessions.get(tenantId);
   if (!session) {
     return res.json({
@@ -1666,48 +1715,6 @@ app.post('/api/whatsapp/register-outbound', (req, res) => {
   });
 });
 
-// Endpoint de estadísticas de prospección y filtro
-app.get('/api/whatsapp/outbound-stats', (req, res) => {
-  return res.json({
-    trackedOutboundCount: outboundPhonesMap.size,
-    processedMessagesCount: processedMessageIds.size,
-    bufferSize: recentMessagesBuffer.length,
-    recentTracked: Array.from(outboundPhonesMap.entries()).slice(-15).map(([ph, info]) => ({
-      phone: ph,
-      ...info
-    }))
-  });
-});
-
-app.get('/api/whatsapp/outbound-tracker-full', (req, res) => {
-  const entries = Array.from(outboundPhonesMap.entries())
-    .filter(([ph]) => /^\d{10,15}$/.test(ph)) // Only real phone numbers, not LIDs
-    .map(([phone, info]) => ({
-      phone,
-      firstSentAt: info.firstSentAt,
-      lastSentAt: info.lastSentAt,
-      snippet: info.snippet || '',
-      replyCount: info.replyCount || 0
-    }))
-    .sort((a, b) => b.lastSentAt - a.lastSentAt);
-  
-  const now = Date.now();
-  const replied = entries.filter(e => e.replyCount > 0).length;
-  const recent24h = entries.filter(e => (now - e.lastSentAt) < 86400000).length;
-  const cold48h = entries.filter(e => (now - e.lastSentAt) > 172800000).length;
-  const dead7d = entries.filter(e => (now - e.lastSentAt) > 604800000).length;
-  
-  return res.json({
-    totalProspected: entries.length,
-    replied,
-    responseRate: entries.length > 0 ? ((replied / entries.length) * 100).toFixed(1) : '0',
-    recent24h,
-    cold48h,
-    dead7d,
-    entries
-  });
-});
-
 // Endpoints oficiales de Blacklist (Números Filtrados - "No es un cliente")
 app.get('/api/blacklist', (req, res) => {
   loadBlacklist();
@@ -1742,17 +1749,35 @@ function getExpectedVinculationPin(tenantId) {
   return prefix + '-' + num;
 }
 
-// 2. Página visual multi-sesión para escanear el Código QR
-app.get('/qr', (req, res) => {
-  const tenantId = sanitizeTenantId(req.query.tenant || req.query.tenantId || req.query.client || 'kindev');
-  const isK = tenantId === 'kindev';
-  const clientLabel = isK ? 'Kindev' : tenantId.replace(/_/g, ' ').toUpperCase();
+// 2. Página visual multi-sesión para escanear el Código QR (protegida por ticket firmado y tenant registrado)
+app.get('/qr', async (req, res) => {
+  let tenantId;
+  try {
+    tenantId = requireTenant(req.query.tenant || req.query.tenantId || req.query.client);
+  } catch {
+    return res.status(400).send('<h3>Cuenta inválida o no especificada.</h3>');
+  }
+  if (isExcludedTenant(tenantId)) {
+    return res.status(409).send('<h3>Esta cuenta utiliza su propia instancia dedicada de WhatsApp.</h3>');
+  }
   const ticket = String(req.query.ticket || '');
   res.set('Cache-Control', 'no-store').set('Referrer-Policy', 'no-referrer');
-  if (ticket && !verifyLinkTicket(ticket, tenantId)) {
-    console.warn(`[WhatsApp:${tenantId}] Ticket de vinculación expirado.`);
+  if (!ticket || !verifyLinkTicket(ticket, tenantId)) {
+    console.warn(`[WhatsApp:${tenantId}] Acceso a /qr rechazado por ticket faltante o expirado.`);
+    return res.status(401).send('<h3>Enlace de vinculación inválido o expirado.</h3><p>Abre Configuración → WhatsApp en Kindev Ads para generar un enlace seguro.</p>');
+  }
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      if (!(await isRegisteredTenant(tenantId))) {
+        return res.status(404).send('<h3>Cuenta no registrada en Kindev Ads.</h3>');
+      }
+    } catch {
+      return res.status(503).send('<h3>No se pudo validar la cuenta en este momento.</h3>');
+    }
   }
 
+  const isK = tenantId === 'kindev';
+  const clientLabel = isK ? 'Kindev' : tenantId.replace(/_/g, ' ').toUpperCase();
   const session = getOrCreateSession(tenantId);
 
   res.send(`
@@ -1853,6 +1878,9 @@ app.get('/qr', (req, res) => {
 app.post('/api/whatsapp/relink', async (req, res) => {
   try {
     const tenantId = requireTenant(req.body?.tenantId || req.query.tenantId);
+    if (isExcludedTenant(tenantId)) {
+      return res.status(409).json({ error: 'Esta cuenta utiliza su propia instancia dedicada de WhatsApp.' });
+    }
     const session = sessions.get(tenantId) || getOrCreateSession(tenantId);
     clearTimeout(session.reconnectTimer);
     const previousSocket = session.sock;
@@ -2336,9 +2364,9 @@ app.get('*', (req, res) => {
 });
 
 if (process.env.NODE_ENV !== 'test') app.listen(PORT, () => {
-  const publicUrl = process.env.RENDER_EXTERNAL_URL || 'https://whatsapp-listeneer.onrender.com';
-  console.log(`🚀 [Kindev CAPI & WhatsApp Server] Activo en puerto ${PORT} (Render Nube)`);
-  console.log(`👉 Enlace Seguro del QR: ${publicUrl}/qr`);
+  const publicUrl = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || 'https://clients-wa.kindevads.com';
+  console.log(`🚀 [Kindev CAPI & WhatsApp Server] Activo en puerto ${PORT}`);
+  console.log(`👉 Salud del servicio: ${publicUrl}/health`);
 });
 
 // Protección contra caídas accidentales del proceso Node.js (EPIPE en pipes rotos de Windows)

@@ -1,15 +1,39 @@
 import crypto from 'node:crypto';
 import { requireTenant } from './tenant-ingestion.js';
 
-const base = (process.env.SUPABASE_URL || '').replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
-const key = process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-async function api(resource, { token = key, method = 'GET', body } = {}) {
-  const response = await fetch(base + resource, { method,
-    headers: { apikey: key, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+function supabaseBase() {
+  const url = String(process.env.SUPABASE_URL || '').replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
+  if (!url) throw new Error('SUPABASE_URL no configurada en el servidor.');
+  return url;
+}
+function supabaseKey() {
+  const key = String(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!key || key.startsWith('sb_publishable_')) throw new Error('SUPABASE_SERVICE_ROLE_KEY no configurada en el servidor.');
+  return key;
+}
+async function api(resource, { token, method = 'GET', body } = {}) {
+  const serviceKey = supabaseKey();
+  const authToken = token || serviceKey;
+  const response = await fetch(supabaseBase() + resource, { method,
+    headers: { apikey: serviceKey, Authorization: 'Bearer ' + authToken, 'Content-Type': 'application/json', Prefer: 'return=representation' },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15000) });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error('No se pudo verificar o guardar la cuenta.');
   return data;
+}
+const tenantExistsCache = new Map();
+export async function isRegisteredTenant(tenantId, now = Date.now()) {
+  const safeId = requireTenant(tenantId);
+  const cached = tenantExistsCache.get(safeId);
+  if (cached && cached.expiresAt > now) return cached.exists;
+  const rows = await api('/rest/v1/tenants?id=eq.' + encodeURIComponent(safeId) + '&select=id&limit=1');
+  const exists = Array.isArray(rows) && rows.length > 0;
+  tenantExistsCache.set(safeId, { exists, expiresAt: now + 60000 });
+  return exists;
+}
+export function isExcludedTenant(tenantId) {
+  const list = String(process.env.EXCLUDED_TENANTS || '').split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+  return list.includes(String(tenantId || '').trim().toLowerCase());
 }
 export async function loadDatabaseTenantConfig(tenantId) {
   requireTenant(tenantId);
@@ -19,7 +43,7 @@ export async function loadDatabaseTenantConfig(tenantId) {
 }
 export async function verifyAccountRequest(req) {
   const token = String(req.headers.authorization || '').replace(/^Bearer /i, '');
-  if (!token || token === key) throw new Error('Inicia sesión para gestionar esta cuenta.');
+  if (!token || token === supabaseKey()) throw new Error('Inicia sesión para gestionar esta cuenta.');
   const user = await api('/auth/v1/user', { token });
   const rows = await api('/rest/v1/tenant_memberships?user_id=eq.' + encodeURIComponent(user.id) + '&select=tenant_id,role');
   if (!rows[0]) throw new Error('No hay una cuenta asignada a esta sesión.');
@@ -31,7 +55,11 @@ export function authorizeTenant(member, tenant) {
   return tenant;
 }
 function signingKey() {
-  const secret = process.env.ADMIN_KEY || process.env['ADMIN-KEY'] || process.env.WEBHOOK_SECRET || process.env.SESSION_ENCRYPTION_KEY || 'kindev_internal_signing_key_fallback';
+  const secret = process.env.ADMIN_KEY || process.env['ADMIN-KEY'] || process.env.WEBHOOK_SECRET || process.env.SESSION_ENCRYPTION_KEY;
+  if (!secret) {
+    if (process.env.NODE_ENV === 'test') return 'test-only-signing-key';
+    throw new Error('Falta clave de firma (ADMIN_KEY / WEBHOOK_SECRET / SESSION_ENCRYPTION_KEY).');
+  }
   return secret;
 }
 export function makeLinkTicket(tenant, userId, now = Date.now()) {
@@ -98,6 +126,7 @@ export function installAccountRoutes(app) {
     try {
       const member = await verifyAccountRequest(req);
       const tenant = authorizeTenant(member, req.body.tenantId);
+      if (isExcludedTenant(tenant)) return res.status(409).json({ error: 'Esta cuenta usa su propia instancia dedicada de WhatsApp.' });
       res.set('Cache-Control', 'no-store').json({ tenantId: tenant, ticket: makeLinkTicket(tenant, member.userId) });
     } catch (error) { res.status(403).json({ error: error.message }); }
   });
